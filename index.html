@@ -51,6 +51,13 @@ textarea{min-height:70px;resize:vertical}
 .actions{display:flex;gap:8px;margin-top:16px}.actions button{flex:1}
 #confirm{z-index:20}
 #toast{position:fixed;left:50%;transform:translateX(-50%);top:calc(10px + env(safe-area-inset-top));background:var(--text);color:var(--bg);padding:10px 16px;border-radius:10px;z-index:30;pointer-events:none;width:max-content;max-width:92vw;font-weight:600}
+.seg{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:12px}
+.seg button{min-height:54px;font-size:.92rem}
+.seg button[aria-pressed=true]{background:var(--accent);color:var(--accent-t);border-color:var(--accent)}
+.grid2 label{display:flex;flex-direction:column;justify-content:flex-end}
+.cm input{min-height:64px;font-size:1.6rem;font-weight:800;text-align:center}
+.result{background:var(--soft);border-radius:12px;padding:12px;margin-top:10px;text-align:center;font-size:1.3rem}
+.result b{font-size:1.8rem;white-space:nowrap}.result span{display:block;font-size:.8rem;color:var(--muted)}
 [hidden]{display:none!important}
 </style>
 </head>
@@ -65,7 +72,17 @@ textarea{min-height:70px;resize:vertical}
 "use strict";
 const KEY='fuelShifts.data', CORRUPT='fuelShifts.corrupt', UNDO='fuelShifts.beforeImport', DRAFT='fuelShifts.draft.', VERSION=1;
 const CURRENCIES=['EUR','UAH','PLN','CZK','HUF','RON','BGN','CHF','GBP','SEK','NOK','DKK','TRY','USD'];
-const PRESETS=[['Volvo','FH 460',600,400],['DAF','XF 480',620,430],['MAN','TGX 18.470',580,400],['Scania','R 450',700,300],['Scania','S 500',700,400],['Mercedes-Benz','Actros 1845',650,390],['Renault','T 480',600,405],['Iveco','S-Way 490',570,490],['Ford','F-MAX 500',600,450]];
+/* [назва, марка, модель, лівий л, висота см, правий л, висота см] */
+const PRESETS=[
+  ['Volvo FH Euro 6','Volvo','FH Euro 6',650,72,650,72],
+  ['Volvo FH (великий + стандартний)','Volvo','FH',810,72,650,72],
+  ['DAF XF / XG','DAF','XF / XG',845,70,430,70],
+  ['Mercedes-Benz Actros MP4/MP5','Mercedes-Benz','Actros MP4/MP5',820,70,480,70],
+  ['MAN TGX','MAN','TGX',760,70,450,70],
+  ['Scania R / S','Scania','R / S',700,70,500,70],
+  ['Renault T','Renault','T',650,70,450,70]];
+const SHAPES={d:'D-подібний / прямокутний із заокругленнями',cyl:'Циліндричний (круглий)'};
+const DEF_H=70;
 const TYPES={full:'Повний бак',partial:'Часткова',can:'Каністра'};
 const SIDES={'':'не вказано',L:'лівий',R:'правий',B:'обидва'};
 const CONFIGS={one:'Один бак','two-sum':'Два баки, облік сумарно','two-split':'Два баки, окремо лівий і правий'};
@@ -92,6 +109,52 @@ const sum=a=>a.reduce((x,y)=>x+y,0);
 let toastTimer;
 function toast(m){const t=$('#toast');t.textContent=m;t.hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.hidden=true,3500)}
 
+/* ---------- см → літри ---------- */
+/* D-подібний бак: у нижніх і верхніх 12% висоти переріз трохи вужчий.
+   Коефіцієнти підібрані так, щоб бак 650 л / 72 см давав 30 см = 269 л, 50 см = 451 л. */
+function dArea(h,H){
+  const c=0.12*H, low=0.153, high=0.045;
+  const u=Math.min(h,c)/c, t=Math.max(0,h-(H-c))/c;
+  return h-low*c/3*(1-Math.pow(1-u,3))-high*c/3*Math.pow(t,3);
+}
+function litersAt(h,H,V,shape){
+  if(!(V>0)||!(h>0))return 0;
+  if(h>=H)return V;
+  if(shape==='cyl'){
+    const R=H/2;
+    const area=R*R*Math.acos((R-h)/R)-(R-h)*Math.sqrt(2*R*h-h*h);
+    return V*area/(Math.PI*R*R);
+  }
+  return V*dArea(h,H)/dArea(H,H);
+}
+/* Параметри баків тягача, зокрема записаних попередньою версією. */
+function tankSpec(t){
+  let L=t.capL, R=t.capR, guessed=false;
+  if(L==null){
+    if(t.config==='one'){L=t.capacity;R=0}
+    else{L=R=(t.capacity||0)/2;guessed=true}
+  }
+  return {L:L||0,R:R||0,hL:t.hL||DEF_H,hR:t.hR||DEF_H,shape:t.shape==='cyl'?'cyl':'d',guessed,noHeight:!t.hL};
+}
+/* Повертає null, доки не введено всі потрібні заміри. */
+function cmCalc(t,rawL,rawR){
+  const k=tankSpec(t), cmL=num(rawL), cmR=k.R?num(rawR):null;
+  if(cmL==null||(k.R&&cmR==null))return null;
+  const left=Math.round(litersAt(cmL,k.hL,k.L,k.shape)), right=k.R?Math.round(litersAt(cmR,k.hR,k.R,k.shape)):null;
+  const over=[];
+  if(cmL>k.hL)over.push(`Лівий бак: ${fmt(cmL)} см більше за висоту ${fmt(k.hL)} см, пораховано як повний.`);
+  if(k.R&&cmR>k.hR)over.push(`Правий бак: ${fmt(cmR)} см більше за висоту ${fmt(k.hR)} см, пораховано як повний.`);
+  return {cmL,cmR,left,right,total:left+(right||0),over};
+}
+const cmText=c=>`Л: ${val(c.cmL)} см`+(c.cmR!=null?`, П: ${val(c.cmR)} см`:'');
+function cmResult(t,c){
+  const k=tankSpec(t);
+  const note=(k.guessed?'<div class="warn">Об’єми лівого й правого баків не задані, прийнято порівну. Уточніть у розділі «Авто».</div>':'')+
+    (k.noHeight?`<div class="warn">Висоту баків не задано, прийнято ${DEF_H} см. Уточніть у розділі «Авто».</div>`:'');
+  if(!c)return `<p class="muted">Введіть ${k.R?'обидва заміри (порожній бак — 0)':'замір'}.</p>${note}`;
+  return `<div class="result">${k.R?`${fmt(c.left,0)} + ${fmt(c.right,0)} = `:''}<b>${fmt(c.total,0)} л</b>${k.R?'<span>лівий + правий = разом</span>':''}</div>${c.over.map(x=>`<div class="warn">${esc(x)}</div>`).join('')}${note}`;
+}
+
 /* ---------- зберігання ---------- */
 const fresh=()=>({version:VERSION,trucks:[],shifts:[],activeId:null,settings:{theme:null,currency:'EUR',lastBackupAt:null,lastTruckId:null}});
 let S=fresh(), locked=false, notice='', saveFailed=false;
@@ -106,11 +169,11 @@ const isDate=v=>typeof v==='string'&&/^\d{4}-\d\d-\d\dT\d\d:\d\d/.test(v);
 function cleanTruck(t){
   if(!isObj(t)||!str(t.brand))return null;
   const config=CONFIGS[t.config]?t.config:'one';
-  return {id:str(t.id)||uid(),brand:str(t.brand),model:str(t.model),plate:str(t.plate),config,capacity:num(t.capacity),capL:num(t.capL),capR:num(t.capR)};
+  return {id:str(t.id)||uid(),brand:str(t.brand),model:str(t.model),plate:str(t.plate),config,capacity:num(t.capacity),capL:num(t.capL),capR:num(t.capR),hL:num(t.hL)||null,hR:num(t.hR)||null,shape:t.shape==='cyl'?'cyl':'d'};
 }
 function cleanPoint(p){
   if(!isObj(p)||!isDate(p.at)||num(p.fuel)==null)return null;
-  return {at:p.at.slice(0,16),fuel:num(p.fuel),left:num(p.left),right:num(p.right),cm:str(p.cm),odo:num(p.odo),note:str(p.note)};
+  return {at:p.at.slice(0,16),fuel:num(p.fuel),left:num(p.left),right:num(p.right),cm:str(p.cm),cmL:num(p.cmL),cmR:num(p.cmR),odo:num(p.odo),note:str(p.note)};
 }
 /* Приймає будь-які дані, повертає коректну структуру та кількість відкинутих записів. */
 function normalize(d){
@@ -247,7 +310,8 @@ function homeView(){
     const last=S.shifts.filter(x=>x.end).sort((a,b)=>b.end.at.localeCompare(a.end.at))[0];
     return reminder+`<section class="card"><span class="badge">Немає активної каденції</span>
       <p>Оберіть тягач, внесіть залишок пального та одометр.</p>
-      <button class="primary big" data-act="start">▶ Почати каденцію</button></section>
+      <button class="primary big" data-act="start">▶ Почати каденцію</button>
+      <button class="big" data-act="calc">📏 Калькулятор баків (см → л)</button></section>
       ${last?`<section class="card"><h2>Остання каденція</h2><div class="muted">${esc(truckName(last.truck))}<br>${fdt(last.start.at)} — ${fdt(last.end.at)}</div>${summary(last)}<button data-act="open" data-id="${last.id}">Відкрити деталі</button></section>`:''}`;
   }
   const c=calc(s),f=fullToFull(s);
@@ -255,6 +319,7 @@ function homeView(){
     <h2 style="margin-top:10px">${esc(truckName(s.truck))}</h2>
     <div class="muted">з ${fdt(s.start.at)}${s.start.note?' · '+esc(s.start.note):''}</div>
     <button class="primary big" data-act="addRefuel" data-shift="${s.id}">⛽ Додати заправку</button>
+    <button class="big" data-act="calc">📏 Калькулятор баків (см → л)</button>
     <div class="stats">${stat('Залишок на старті',fmt(s.start.fuel)+' л')}${stat('Заправлено ('+c.count+')',fmt(c.filled)+' л')}${stat('Пробіг до останньої заправки',c.dist==null?'—':fmt(c.dist,0)+' км')}${stat('Витрати на пальне',costText(c.costs))}${f!=null?stat('Між повними баками',fmt(f)+' л/100'):''}</div>
     ${shiftWarnings(s).map(w=>`<div class="warn">${esc(w)}</div>`).join('')}
     <button class="big" data-act="finish" data-shift="${s.id}">🏁 Завершити каденцію</button></section>
@@ -310,9 +375,9 @@ function renderHistoryList(){
   (list.map(s=>{const c=calc(s);return `<section class="card"><b>${esc(truckName(s.truck))}</b><div class="muted">${fdt(s.start.at)} — ${s.end?fdt(s.end.at):'<b>не завершена</b>'}</div><p>${c.dist==null?'—':fmt(c.dist,0)} км · ${c.used==null?'—':fmt(c.used)} л · ${c.l100==null?'—':fmt(c.l100,2)} л/100 км</p><button data-act="open" data-id="${s.id}">Деталі</button></section>`}).join('')||'<p class="muted">Нічого не знайдено. Завершені каденції з’являться тут.</p>');
 }
 function trucksView(){
-  return `<section class="card"><h2>Мої тягачі</h2>${S.trucks.map(t=>`<div class="item"><b>${esc(truckName(t))}</b><div class="muted">${fmt(t.capacity,0)} л · ${CONFIGS[t.config]}${t.config==='two-split'?` (Л ${fmt(t.capL,0)} / П ${fmt(t.capR,0)})`:''}</div><div class="row" style="margin-top:6px"><button class="small" data-act="editTruck" data-id="${t.id}">✏️ Змінити</button><button class="small danger" data-act="delTruck" data-id="${t.id}">Видалити</button></div></div>`).join('')||'<p class="muted">Ще немає доданих авто. Оберіть модель зі списку нижче або додайте власну.</p>'}
+  return `<section class="card"><h2>Мої тягачі</h2>${S.trucks.map(t=>`<div class="item"><b>${esc(truckName(t))}</b><div class="muted">${(k=>(k.R?`Л ${fmt(k.L,0)} л / ${fmt(k.hL)} см · П ${fmt(k.R,0)} л / ${fmt(k.hR)} см`:`${fmt(k.L,0)} л / ${fmt(k.hL)} см`)+' · '+(k.shape==='cyl'?'круглий':'D-подібний'))(tankSpec(t))}</div><div class="row" style="margin-top:6px"><button class="small" data-act="editTruck" data-id="${t.id}">✏️ Змінити</button><button class="small danger" data-act="delTruck" data-id="${t.id}">Видалити</button></div></div>`).join('')||'<p class="muted">Ще немає доданих авто. Оберіть модель зі списку нижче або додайте власну.</p>'}
   <button class="primary big" data-act="newTruck">+ Додати власний тягач</button></section>
-  <section class="card"><h2>Популярні моделі</h2><p class="muted">Об'єми баків орієнтовні: вони залежать від комплектації. Перевірте за документами свого авто.</p>${PRESETS.map((p,i)=>`<div class="item between"><div><b>${p[0]} ${p[1]}</b><div class="muted">${p[2]} + ${p[3]} = ${p[2]+p[3]} л</div></div><button class="small" data-act="preset" data-id="${i}">Обрати</button></div>`).join('')}</section>`;
+  <section class="card"><h2>Шаблони тягачів</h2><p class="muted">Об'єми та висоти орієнтовні: вони залежать від комплектації. Перевірте за своїм авто.</p>${PRESETS.map((p,i)=>`<div class="item between"><div><b>${p[0]}</b><div class="muted">Л ${p[3]} л / ${p[4]} см · П ${p[5]} л / ${p[6]} см</div></div><button class="small" data-act="preset" data-id="${i}">Обрати</button></div>`).join('')}</section>`;
 }
 function settingsView(){
   return `<section class="card"><h2>Резервна копія</h2>
@@ -342,9 +407,9 @@ function ask(text,yes='Так',danger=false){
 }
 function closeForm(){$('#modal').hidden=true;$('#modal').innerHTML=''}
 /* Форма з чернеткою: введене не губиться, якщо сторінка перезавантажиться. */
-function openForm({title,body,draft,submit='Зберегти',onInput,onSubmit}){
+function openForm({title,body,draft,submit='Зберегти',onInput,onSubmit,setup,closeOnly}){
   const m=$('#modal');
-  m.innerHTML=`<form class="sheet" novalidate autocomplete="off"><h2>${esc(title)}</h2>${body}<div id="err" class="warn" hidden></div><div id="live"></div><div class="actions"><button type="button" id="cancel">Скасувати</button><button type="submit" class="primary">${submit}</button></div></form>`;
+  m.innerHTML=`<form class="sheet" novalidate autocomplete="off"><h2>${esc(title)}</h2>${body}<div id="err" class="warn" hidden></div><div id="live"></div><div class="actions"><button type="button" id="cancel">${closeOnly?'Закрити':'Скасувати'}</button>${closeOnly?'':`<button type="submit" class="primary">${submit}</button>`}</div></form>`;
   m.hidden=false;
   const f=m.firstElementChild;
   let changed={};
@@ -368,6 +433,7 @@ function openForm({title,body,draft,submit='Зберегти',onInput,onSubmit})
       if(draft)ls.del(DRAFT+draft);closeForm();
     }finally{busy=false}
   };
+  if(setup)setup(f);
   live();
 }
 const field=(label,name,value='',extra='inputmode="decimal"')=>`<label>${label}<input name="${name}" value="${esc(value)}" ${extra}></label>`;
@@ -382,36 +448,72 @@ function readNum(f,name,label,required){
 }
 const guard=fn=>async f=>{try{return await fn(f)}catch(e){return e.message}};
 
-function fuelFields(truck,p){
-  if(truck.config!=='two-split')return field("Пального в баках, л *",'fuel',val(p&&p.fuel));
+function manualFields(truck,p){
+  if(truck.config!=='two-split')return field("Пального в баках, л",'fuel',val(p&&p.fuel));
   const onlyTotal=p&&p.left==null&&p.right==null;
   return `<div class="grid2">${field('Лівий бак, л','left',val(p&&p.left))}${field('Правий бак, л','right',val(p&&p.right))}</div>${field('АБО загальна сума, л (якщо не ділите)','fuel',onlyTotal?val(p.fuel):'')}`;
 }
-function readFuel(f){
-  if(!f.elements.left)return {fuel:readNum(f,'fuel','Пального в баках',true),left:null,right:null};
+function cmInputs(t,l,r){
+  return `<div class="grid2 cm">${field(tankSpec(t).R?'Лівий бак, см':'Замір у баку, см','cmL',val(l))}${tankSpec(t).R?field('Правий бак, см','cmR',val(r)):''}</div>`;
+}
+function fuelFields(truck,p){
+  const mode=p&&p.cmL==null?'l':'cm';
+  return `<input type="hidden" name="mode" value="${mode}">
+  <div class="seg"><button type="button" data-mode="cm">📏 Замір лінійкою (см)</button><button type="button" data-mode="l">Ввести літри вручну</button></div>
+  <div data-pane="cm">${cmInputs(truck,p&&p.cmL,p&&p.cmR)}<div id="cmOut"></div></div>
+  <div data-pane="l">${manualFields(truck,p)}</div>`;
+}
+function setupFuel(truck){
+  return f=>{
+    const update=()=>{
+      const m=f.elements.mode.value;
+      f.querySelectorAll('[data-pane]').forEach(x=>x.hidden=x.dataset.pane!==m);
+      f.querySelectorAll('[data-mode]').forEach(x=>x.setAttribute('aria-pressed',x.dataset.mode===m));
+      f.querySelector('#cmOut').innerHTML=cmResult(truck,cmCalc(truck,f.elements.cmL.value,f.elements.cmR&&f.elements.cmR.value));
+    };
+    f.querySelectorAll('[data-mode]').forEach(x=>x.onclick=()=>{
+      f.elements.mode.value=x.dataset.mode;
+      f.elements.mode.dispatchEvent(new Event('input',{bubbles:true}));
+    });
+    f.addEventListener('input',update);update();
+  };
+}
+function readFuel(f,truck){
+  if(f.elements.mode.value==='cm'){
+    const two=tankSpec(truck).R;
+    readNum(f,'cmL',two?'Лівий бак, см':'Замір, см',true);if(two)readNum(f,'cmR','Правий бак, см',true);
+    const c=cmCalc(truck,f.elements.cmL.value,two?f.elements.cmR.value:null);
+    return {fuel:c.total,left:two?c.left:null,right:c.right,cmL:c.cmL,cmR:c.cmR};
+  }
+  const none={cmL:null,cmR:null};
+  if(!f.elements.left)return {...none,fuel:readNum(f,'fuel','Пального в баках',true),left:null,right:null};
   const left=readNum(f,'left','Лівий бак'),right=readNum(f,'right','Правий бак'),total=readNum(f,'fuel','Загальна сума');
   if(left!=null||right!=null){
     if(left==null||right==null)throw new Error('Вкажіть обидва баки (порожній — 0) або лише загальну суму.');
     if(total!=null&&Math.abs(total-left-right)>0.5)throw new Error('Загальна сума не збігається з лівим і правим баком. Залиште щось одне.');
-    return {fuel:left+right,left,right};
+    return {...none,fuel:left+right,left,right};
   }
   if(total==null)throw new Error('Вкажіть залишок пального.');
-  return {fuel:total,left:null,right:null};
+  return {...none,fuel:total,left:null,right:null};
 }
-function readPoint(f){
+function readPoint(f,truck){
   const at=f.elements.at.value;if(!at)throw new Error('Вкажіть дату й час.');
-  return {at,...readFuel(f),cm:f.elements.cm.value.trim(),odo:readNum(f,'odo','Одометр',true),note:f.elements.note.value.trim()};
+  const fuel=readFuel(f,truck), extra=f.elements.cm.value.trim();
+  const cm=[fuel.cmL!=null?cmText(fuel):'',extra].filter(Boolean).join('; ');
+  return {at,...fuel,cm,odo:readNum(f,'odo','Одометр',true),note:f.elements.note.value.trim()};
 }
-const pointFields=(truck,p)=>`${dtField(p?p.at:nowLocal())}${fuelFields(truck,p)}${field('Одометр, км *','odo',val(p&&p.odo))}${field('Показник у см / датчик / акт (необов’язково)','cm',p?p.cm:'','')}${field('Примітка (напрямок, причіп тощо)','note',p?p.note:'','')}`;
+/* Автоматичну частину «Л: … см» не показуємо в полі для власного тексту. */
+const extraCm=p=>!p?'':p.cmL==null?p.cm:p.cm.replace(/^Л: [\d,]+ см(, П: [\d,]+ см)?(; )?/,'');
+const pointFields=(truck,p)=>`${dtField(p?p.at:nowLocal())}${fuelFields(truck,p)}${field('Одометр, км *','odo',val(p&&p.odo))}${field('Датчик / акт (необов’язково)','cm',extraCm(p),'')}${field('Примітка (напрямок, причіп тощо)','note',p?p.note:'','')}`;
 
 function startForm(truckId){
   if(activeShift()){toast('Вже є активна каденція. Спершу завершіть її.');return}
   if(!S.trucks.length){tab='trucks';render();toast('Спершу оберіть або додайте тягач');return}
   const t=S.trucks.find(x=>x.id===(truckId||S.settings.lastTruckId))||S.trucks[0];
-  openForm({title:'Початок каденції',submit:'Почати',draft:'start.'+t.id,
+  openForm({title:'Початок каденції',submit:'Почати',draft:'start.'+t.id,setup:setupFuel(t),
     body:select('Тягач','truck',S.trucks.map(x=>[x.id,truckName(x)]),t.id)+pointFields(t),
     onSubmit:guard(async f=>{
-      const start=readPoint(f);
+      const start=readPoint(f,t);
       const w=shiftWarnings({truck:t,start,end:null,refuels:[]});
       if(w.length&&!await ask(w.join('\n')+'\n\nПочати попри це?','Почати'))return false;
       let conflict=false;
@@ -428,22 +530,22 @@ function startForm(truckId){
 }
 function editStart(sid){
   const s=shiftById(sid);
-  openForm({title:'Дані старту',body:pointFields(s.truck,s.start),onSubmit:guard(f=>{
-    const p=readPoint(f);commit(()=>{const x=shiftById(sid);if(x)x.start=p});
+  openForm({title:'Дані старту',body:pointFields(s.truck,s.start),setup:setupFuel(s.truck),onSubmit:guard(f=>{
+    const p=readPoint(f,s.truck);commit(()=>{const x=shiftById(sid);if(x)x.start=p});
   })});
 }
 function finishForm(sid){
   const s=shiftById(sid);
   const preview=f=>{
     try{
-      const x={...s,end:readPoint(f)},w=shiftWarnings(x);
+      const x={...s,end:readPoint(f,s.truck)},w=shiftWarnings(x);
       return `<h3>Попередній підсумок</h3>${summary(x)}${w.map(t=>`<div class="warn">${esc(t)}</div>`).join('')}`;
     }catch(e){return '<p class="muted">Заповніть залишок і одометр, щоб побачити підсумок.</p>'}
   };
   openForm({title:s.end?'Дані завершення':'Завершення каденції',submit:s.end?'Зберегти':'Завершити',draft:s.end?null:'finish.'+sid,
-    body:pointFields(s.truck,s.end),onInput:preview,
+    body:pointFields(s.truck,s.end),setup:setupFuel(s.truck),onInput:preview,
     onSubmit:guard(async f=>{
-      const end=readPoint(f);
+      const end=readPoint(f,s.truck);
       const w=shiftWarnings({...shiftById(sid),end});
       if(w.length){if(!await ask('Перевірте:\n• '+w.join('\n• ')+'\n\nЗберегти попри попередження?','Зберегти'))return false}
       else if(!s.end&&!await ask('Завершити каденцію?','Завершити'))return false;
@@ -488,21 +590,36 @@ function refuelForm(sid,rid){
     })});
 }
 function truckForm(t,preset){
-  const p=preset!=null?PRESETS[preset]:null;
-  const b=t||(p?{brand:p[0],model:p[1],plate:'',config:'two-sum',capacity:p[2]+p[3],capL:p[2],capR:p[3]}:{config:'one'});
-  openForm({title:t?'Зміна тягача':'Новий тягач',draft:t||p?null:'truck',
-    body:`${field('Марка *','brand',b.brand||'','')}${field('Модель *','model',b.model||'','')}${field('Держномер / номер авто','plate',b.plate||'','autocapitalize="characters"')}
-    ${select('Конфігурація','config',Object.entries(CONFIGS),b.config)}${field('Загальний об’єм баків, л','capacity',val(b.capacity))}
-    <div class="grid2">${field('Лівий бак, л','capL',val(b.capL))}${field('Правий бак, л','capR',val(b.capR))}</div><p class="muted">Об'єми лівого й правого потрібні лише для окремого обліку: загальний порахується сам.</p>`,
+  const k=t?tankSpec(t):null;
+  openForm({title:t?'Зміна тягача':'Новий тягач',draft:t||preset!=null?null:'truck',
+    body:`${select('Шаблон тягача (пресет)','preset',[['','Свій варіант (ручне введення)'],...PRESETS.map((p,i)=>[String(i),p[0]])],preset!=null?String(preset):'')}
+    ${field('Марка *','brand',t?t.brand:'','')}${field('Модель *','model',t?t.model:'','')}${field('Держномер / номер авто','plate',t?t.plate:'','autocapitalize="characters"')}
+    <div class="grid2">${field('Лівий бак, л *','capL',val(k&&k.L))}${field('Висота лівого, см','hL',val(k?k.hL:DEF_H))}
+    ${field('Правий бак, л','capR',val(k?k.R:0))}${field('Висота правого, см','hR',val(k?k.hR:DEF_H))}</div>
+    <p class="muted">Якщо бак один, у правому залиште 0.${k&&k.guessed?' Раніше був заданий лише загальний об’єм, тому поділ порівну — перевірте.':''}</p>
+    ${select('Форма перерізу бака','shape',Object.entries(SHAPES),k?k.shape:'d')}
+    ${select('Ручне введення літрів (для двох баків)','config',[['two-split','Окремо лівий і правий'],['two-sum','Сумарно']],t&&t.config==='two-sum'?'two-sum':'two-split')}`,
+    setup:f=>{
+      const fill=()=>{
+        const p=PRESETS[f.preset.value];if(!f.preset.value||!p)return;
+        if(!f.brand.value||PRESETS.some(x=>x[1]===f.brand.value))f.brand.value=p[1];
+        if(!f.model.value||PRESETS.some(x=>x[2]===f.model.value))f.model.value=p[2];
+        ['capL','hL','capR','hR'].forEach((n,i)=>f.elements[n].value=p[i+3]);
+        f.shape.value='d';
+      };
+      f.preset.onchange=()=>{
+        fill();
+        ['brand','model','capL','hL','capR','hR','shape'].forEach(n=>f.elements[n].dispatchEvent(new Event('input',{bubbles:true})));
+      };
+      if(preset!=null)fill();
+    },
     onSubmit:guard(f=>{
-      const brand=f.brand.value.trim(),model=f.model.value.trim(),config=f.config.value;
+      const brand=f.brand.value.trim(),model=f.model.value.trim();
       if(!brand||!model)throw new Error('Вкажіть марку та модель.');
-      let capacity=readNum(f,'capacity','Загальний об’єм'),capL=null,capR=null;
-      if(config==='two-split'){
-        capL=readNum(f,'capL','Лівий бак',true);capR=readNum(f,'capR','Правий бак',true);capacity=capL+capR;
-      }
-      if(!capacity)throw new Error('Вкажіть об’єм баків більше 0.');
-      const rec={id:t?t.id:uid(),brand,model,plate:f.plate.value.trim().toUpperCase(),config,capacity,capL,capR};
+      const capL=readNum(f,'capL','Лівий бак, л',true),capR=readNum(f,'capR','Правий бак, л')||0;
+      if(!capL)throw new Error('Об’єм лівого бака має бути більшим за 0.');
+      const hL=readNum(f,'hL','Висота лівого')||DEF_H,hR=readNum(f,'hR','Висота правого')||DEF_H;
+      const rec={id:t?t.id:uid(),brand,model,plate:f.plate.value.trim().toUpperCase(),config:capR?f.config.value:'one',capacity:capL+capR,capL,capR,hL,hR,shape:f.shape.value};
       commit(d=>{
         const i=d.trucks.findIndex(x=>x.id===rec.id);
         i<0?d.trucks.push(rec):d.trucks[i]=rec;
@@ -510,6 +627,28 @@ function truckForm(t,preset){
         const a=activeShift();if(a&&a.truckId===rec.id)a.truck={...rec};
       },'Тягач збережено');
     })});
+}
+/* Швидкий калькулятор: нічого не записує в каденції. */
+function calcForm(){
+  const a=activeShift();
+  const list=S.trucks.map(t=>[t.id,truckName(t),t]);
+  if(a&&!list.some(x=>x[0]===a.truckId))list.unshift([a.truckId,truckName(a.truck),a.truck]);
+  PRESETS.forEach((p,i)=>list.push(['p'+i,'Шаблон: '+p[0],{capL:p[3],hL:p[4],capR:p[5],hR:p[6],shape:'d'}]));
+  const first=(a&&a.truckId)||(list.find(x=>x[0]===S.settings.lastTruckId)||list[0])[0];
+  openForm({title:'Калькулятор баків (см → л)',closeOnly:true,onSubmit:()=>false,
+    body:`${select('Тягач','calcTruck',list.map(x=>[x[0],x[1]]),first)}<div id="calcBody"></div>`,
+    setup:f=>{
+      const current=()=>list.find(x=>x[0]===f.calcTruck.value)[2];
+      const out=()=>{f.querySelector('#cmOut').innerHTML=cmResult(current(),cmCalc(current(),f.elements.cmL.value,f.elements.cmR&&f.elements.cmR.value))};
+      const build=()=>{
+        const l=f.elements.cmL?f.elements.cmL.value:'',r=f.elements.cmR?f.elements.cmR.value:'';
+        f.querySelector('#calcBody').innerHTML=cmInputs(current())+'<div id="cmOut"></div>';
+        f.elements.cmL.value=l;if(f.elements.cmR)f.elements.cmR.value=r;out();
+      };
+      f.calcTruck.onchange=build;
+      f.addEventListener('input',e=>{if(e.target.name!=='calcTruck')out()});
+      build();
+    }});
 }
 
 /* ---------- звіти та файли ---------- */
@@ -541,9 +680,9 @@ function csv(list){
   const rows=[['Запис','Авто','Дата й час','Літри / залишок, л','Одометр, км','Сума','Валюта','Тип','Бак','Місце','Примітка','Заправлено, л','Витрачено, л','Пробіг, км','л/100 км']];
   list.forEach(s=>{
     const c=calc(s),n=truckName(s.truck);
-    rows.push(['Початок',n,fdt(s.start.at),s.start.fuel,s.start.odo,'','','','','',s.start.note]);
+    rows.push(['Початок',n,fdt(s.start.at),s.start.fuel,s.start.odo,'','','','','',[s.start.cm,s.start.note].filter(Boolean).join('; ')]);
     [...s.refuels].sort((a,b)=>a.at.localeCompare(b.at)).forEach(r=>rows.push(['Заправка',n,fdt(r.at),r.liters,r.odo,cost(r),r.currency,TYPES[r.type],r.side?SIDES[r.side]:'',r.place,r.note]));
-    if(s.end)rows.push(['Кінець',n,fdt(s.end.at),s.end.fuel,s.end.odo,'','','','','',s.end.note,c.filled,c.used,c.dist,c.l100]);
+    if(s.end)rows.push(['Кінець',n,fdt(s.end.at),s.end.fuel,s.end.odo,'','','','','',[s.end.cm,s.end.note].filter(Boolean).join('; '),c.filled,c.used,c.dist,c.l100]);
   });
   return '\ufeff'+rows.map(r=>r.map(cell).join(';')).join('\r\n');
 }
@@ -608,6 +747,7 @@ const actions={
     if(!await ask('Зробити цю каденцію знову активною? Дані завершення буде прибрано.','Відновити'))return;
     commit(d=>{const s=shiftById(sid);if(s&&!activeShift()){s.end=null;d.activeId=sid;tab='home';viewId=null}},'Каденцію відновлено');
   },
+  calc:()=>calcForm(),
   newTruck:()=>truckForm(),
   preset:i=>truckForm(null,Number(i)),
   editTruck:id=>truckForm(S.trucks.find(t=>t.id===id)),
